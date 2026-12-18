@@ -95,7 +95,12 @@ jobs:
           ACCT: ${{ inputs.aws-account-id }}
           ORG: ${{ inputs.organization-id }}
           BRANCH: ${{ inputs.branch }}
+          NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
         run: |
+          if [ -z "$NPM_KEY" ]; then
+            echo "::error::The repository secret SYNTHETIQ_NPM_KEY is missing. Copy your organization's key from the Synthetiq Console (Settings › Infrastructure › npm registry key) and add it under Settings › Secrets and variables › Actions, then run this again."
+            exit 1
+          fi
           [[ "$ACCT" =~ ^[0-9]{12}$ ]] || { echo "::error::aws-account-id must be 12 digits"; exit 1; }
           [[ "$ORG" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { echo "::error::organization-id must be a UUID (Synthetiq Console › Settings)"; exit 1; }
           if [ -f _infra/synthetiq.yaml ]; then

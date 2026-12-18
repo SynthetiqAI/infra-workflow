@@ -87,11 +87,14 @@ jobs:
       plan-role-arn: ${{ steps.resolve.outputs.plan-role-arn }}
       apply-role-arn: ${{ steps.resolve.outputs.apply-role-arn }}
       organization-id: ${{ steps.resolve.outputs.organization-id }}
+      configured: ${{ steps.resolve.outputs.configured }}
     steps:
       - if: inputs.plan-role-arn == '' || inputs.apply-role-arn == '' || inputs.organization-id == ''
         uses: actions/checkout@v6
         with:
-          sparse-checkout: ${{ inputs.working-directory == '.' && '_infra/github-ci.json' || format('{0}/_infra/github-ci.json', inputs.working-directory) }}
+          sparse-checkout: |
+            ${{ inputs.working-directory != '.' && format('{0}/', inputs.working-directory) || '' }}_infra/github-ci.json
+            ${{ inputs.working-directory != '.' && format('{0}/', inputs.working-directory) || '' }}_infra/synthetiq.yaml
           sparse-checkout-cone-mode: false
 
       - id: resolve
@@ -100,8 +103,16 @@ jobs:
           APPLY: ${{ inputs.apply-role-arn }}
           ORG: ${{ inputs.organization-id }}
           FILE: ${{ inputs.working-directory }}/_infra/github-ci.json
+          CONFIG: ${{ inputs.working-directory }}/_infra/synthetiq.yaml
         run: |
           if [ -z "$PLAN" ] || [ -z "$APPLY" ] || [ -z "$ORG" ]; then
+            # A repo just created from the template has neither file: nothing to
+            # plan yet, so skip rather than fail its first commit.
+            if [ ! -f "$FILE" ] && [ ! -f "$CONFIG" ]; then
+              echo "::notice::Not configured yet. Run the Configure Synthetiq workflow to write _infra/synthetiq.yaml and _infra/github-ci.json."
+              echo "configured=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             if [ ! -f "$FILE" ]; then
               echo "::error::$FILE is missing. Run the Configure Synthetiq workflow, or pass plan-role-arn, apply-role-arn and organization-id."
               exit 1
@@ -117,11 +128,12 @@ jobs:
             echo "plan-role-arn=$PLAN"
             echo "apply-role-arn=$APPLY"
             echo "organization-id=$ORG"
+            echo "configured=true"
           } >> "$GITHUB_OUTPUT"
 
   # ---- PLAN (pull request) ----
   plan:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && needs.config.outputs.configured == 'true'
     needs: config
     runs-on: ubuntu-latest
     steps:
@@ -210,7 +222,7 @@ jobs:
 
   # ---- APPLY (merge to main) ----
   apply:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && needs.config.outputs.configured == 'true'
     needs: config
     runs-on: ubuntu-latest
     steps:
