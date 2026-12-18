@@ -1,0 +1,194 @@
+# Synthetiq BYOI infrastructure — reusable Configure workflow.
+#
+# Run once, after the synthetiq-bootstrap stack (Launch Stack) is
+# CREATE_COMPLETE. It reads the stack's outputs, writes _infra/synthetiq.yaml
+# and _infra/github-ci.json, installs the pinned CLI (committing the lockfile),
+# and pushes a branch for you to open as a pull request. That pull request's
+# plan, and the apply when you merge it, run in plan-apply.yml.
+#
+# Call it from your infra repo (see SynthetiqAI/infra-template):
+#
+#   on:
+#     workflow_dispatch:
+#       inputs:
+#         aws-account-id:  { description: AWS account id the bootstrap stack is in, required: true }
+#         organization-id: { description: Synthetiq organization id (Console › Settings), required: true }
+#   permissions:
+#     id-token: write
+#     contents: write
+#   jobs:
+#     configure:
+#       uses: SynthetiqAI/infra-workflow/.github/workflows/configure.yml@v1
+#       with:
+#         aws-account-id:  ${{ inputs.aws-account-id }}
+#         organization-id: ${{ inputs.organization-id }}
+#       secrets:
+#         SYNTHETIQ_NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
+#
+# The job runs in the `synthetiq-configure` environment, which the bootstrap
+# stack's plan role trusts (subject repo:<owner>/<repo>:environment:synthetiq-configure).
+# GitHub creates the environment on the first run if the repo doesn't have it.
+#
+# Why a branch and not a pull request: a pull request opened with the
+# workflow's own token doesn't start other workflows, so its plan would never
+# run. The job summary links to open it yourself.
+name: synthetiq configure
+
+on:
+  workflow_call:
+    inputs:
+      aws-account-id:
+        description: AWS account id the bootstrap stack is in
+        required: true
+        type: string
+      organization-id:
+        description: Synthetiq organization id (Synthetiq Console › Settings)
+        required: true
+        type: string
+      stack-name:
+        description: Bootstrap stack name
+        required: false
+        default: synthetiq-bootstrap
+        type: string
+      region:
+        description: Region the bootstrap stack is in
+        required: false
+        default: us-east-1
+        type: string
+      branch:
+        description: Branch to push the config to
+        required: false
+        default: synthetiq-config
+        type: string
+      node-version:
+        required: false
+        default: "22"
+        type: string
+      working-directory:
+        description: Path to the Synthetiq infra root (holds package.json, .npmrc, _infra/). Default = repo root.
+        required: false
+        default: "."
+        type: string
+      console-url:
+        description: Synthetiq Console base URL, for the trust-policy link in the job summary
+        required: false
+        default: https://console.synthetiq.com
+        type: string
+    secrets:
+      SYNTHETIQ_NPM_KEY:
+        description: Auth token for the Synthetiq private npm registry (to install @synthetiq/cli)
+        required: true
+
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    # The plan role trusts this environment's subject, so this job can read the stack.
+    environment: synthetiq-configure
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check inputs
+        env:
+          ACCT: ${{ inputs.aws-account-id }}
+          ORG: ${{ inputs.organization-id }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          [[ "$ACCT" =~ ^[0-9]{12}$ ]] || { echo "::error::aws-account-id must be 12 digits"; exit 1; }
+          [[ "$ORG" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "::error::organization-id must be a UUID (Synthetiq Console › Settings)"; exit 1; }
+          if [ -f _infra/synthetiq.yaml ]; then
+            echo "::error::_infra/synthetiq.yaml already exists. Change it in a pull request instead."
+            exit 1
+          fi
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            echo "::error::Branch $BRANCH already exists. Open it as a pull request, or delete it and run this again."
+            exit 1
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.aws-account-id }}:role/synthetiq-infra-plan
+          aws-region: ${{ inputs.region }}
+
+      - name: Read the bootstrap stack
+        id: stack
+        env:
+          STACK: ${{ inputs.stack-name }}
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          status=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text)
+          case "$status" in
+            CREATE_COMPLETE|UPDATE_COMPLETE) ;;
+            *) echo "::error::Stack $STACK is $status. Wait for CREATE_COMPLETE, or fix it in the AWS console."; exit 1 ;;
+          esac
+          init=$(out InitCommand)
+          [[ "$init" == "npx synthetiq infra init "* ]] || { echo "::error::Stack $STACK has no InitCommand output. Is it the Synthetiq bootstrap stack?"; exit 1; }
+          { echo "init<<EOF"; echo "$init"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+          { echo "note<<EOF"; out ConfigNote; echo "EOF"; } >> "$GITHUB_OUTPUT"
+          echo "cli-version=$(out CliVersion)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install the pinned CLI (writes package-lock.json)
+        env:
+          SYNTHETIQ_NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
+        run: npm install
+
+      - name: Write _infra/
+        env:
+          INIT: ${{ steps.stack.outputs.init }}
+          NOTE: ${{ steps.stack.outputs.note }}
+          ACCT: ${{ inputs.aws-account-id }}
+          ORG: ${{ inputs.organization-id }}
+        run: |
+          # init runs with the plan role, which checks the stack's values
+          # against the account (VPC, subnets, certificates).
+          bash -c "$INIT"
+          if [ -n "$NOTE" ] && [ "$NOTE" != "None" ]; then printf '%s\n' "$NOTE" >> _infra/synthetiq.yaml; fi
+          jq -n --arg a "$ACCT" --arg o "$ORG" '{aws_account_id: $a, organization_id: $o}' > _infra/github-ci.json
+          cat _infra/synthetiq.yaml
+
+      - name: Push the config branch
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add _infra/synthetiq.yaml _infra/github-ci.json package-lock.json
+          git commit -m "Configure Synthetiq infrastructure"
+          git push -u origin "$BRANCH"
+
+      - name: Next steps
+        env:
+          SUBJECT: repo:${{ github.repository_owner }}@${{ github.repository_owner_id }}/${{ github.event.repository.name }}@${{ github.repository_id }}:ref:refs/heads/main
+          PLAIN_SUBJECT: repo:${{ github.repository }}:ref:refs/heads/main
+          CONSOLE: ${{ inputs.console-url }}
+          COMPARE: ${{ github.server_url }}/${{ github.repository }}/compare/${{ github.event.repository.default_branch }}...${{ inputs.branch }}?expand=1
+          STACK_CLI: ${{ steps.stack.outputs.cli-version }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          link=$(jq -rn --arg c "$CONSOLE" --arg s "$SUBJECT" \
+            '"\($c)/console/settings/trust-policies/new?issuer=\("https://token.actions.githubusercontent.com" | @uri)&subject=\($s | @uri)"')
+          pinned=$(jq -r '.dependencies["@synthetiq/cli"] // .devDependencies["@synthetiq/cli"] // empty' package.json | sed 's/^[\^~=v]*//')
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Synthetiq config is ready on \`${BRANCH}\`
+
+          1. **[Create the Synthetiq trust policy](${link})** for your CI service account (role *CI Provision Apply*), or add it by hand in Synthetiq Console › Settings › Trust policies:
+             - Issuer: \`https://token.actions.githubusercontent.com\`
+             - Subject:
+
+               \`\`\`
+               ${SUBJECT}
+               \`\`\`
+
+             If this repo sends plain subjects, use \`${PLAIN_SUBJECT}\` instead.
+          2. **[Open the pull request](${COMPARE})**, review the plan, and merge. Merging provisions the infrastructure.
+          EOF
+          if [ -n "$STACK_CLI" ] && [ -n "$pinned" ] && [ "$STACK_CLI" != "$pinned" ]; then
+            echo "::warning::The bootstrap stack is for CLI $STACK_CLI, but package.json pins @synthetiq/cli $pinned. Update the stack with the $pinned template, or the apply role may be missing permissions."
+          fi

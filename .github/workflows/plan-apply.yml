@@ -5,12 +5,14 @@
 #   jobs:
 #     infra:
 #       uses: SynthetiqAI/infra-workflow/.github/workflows/plan-apply.yml@v1
-#       with:
-#         plan-role-arn:   arn:aws:iam::<acct>:role/synthetiq-infra-plan
-#         apply-role-arn:  arn:aws:iam::<acct>:role/synthetiq-infra-apply
-#         organization-id: <your-org-id>
 #       secrets:
 #         SYNTHETIQ_NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
+#
+# The AWS account and Synthetiq organization come from _infra/github-ci.json
+# ({ "aws_account_id", "organization_id" }), which the Configure workflow
+# (configure.yml) writes; the roles are the bootstrap stack's
+# synthetiq-infra-plan and synthetiq-infra-apply. Pass plan-role-arn,
+# apply-role-arn and organization-id to use other roles; inputs win over the file.
 #
 # The caller defines the triggers (pull_request + push to main on _infra/**)
 # and grants permissions: id-token: write, contents: write, pull-requests: write.
@@ -30,16 +32,19 @@ on:
   workflow_call:
     inputs:
       plan-role-arn:
-        description: AWS role assumed for the plan (change-set verbs only)
-        required: true
+        description: AWS role assumed for the plan (change-set verbs only). Default = synthetiq-infra-plan in the account from _infra/github-ci.json
+        required: false
+        default: ""
         type: string
       apply-role-arn:
-        description: AWS role assumed for the apply (full provisioning policy)
-        required: true
+        description: AWS role assumed for the apply (full provisioning policy). Default = synthetiq-infra-apply in the account from _infra/github-ci.json
+        required: false
+        default: ""
         type: string
       organization-id:
-        description: Synthetiq organization id the apply provisions into
-        required: true
+        description: Synthetiq organization id the apply provisions into. Default = organization_id from _infra/github-ci.json
+        required: false
+        default: ""
         type: string
       aws-region:
         description: Region for the STS/role assumption (the CLI uses the region in synthetiq.yaml for CloudFormation)
@@ -75,9 +80,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # ---- ROLES AND ORGANIZATION (inputs, or _infra/github-ci.json) ----
+  config:
+    runs-on: ubuntu-latest
+    outputs:
+      plan-role-arn: ${{ steps.resolve.outputs.plan-role-arn }}
+      apply-role-arn: ${{ steps.resolve.outputs.apply-role-arn }}
+      organization-id: ${{ steps.resolve.outputs.organization-id }}
+    steps:
+      - if: inputs.plan-role-arn == '' || inputs.apply-role-arn == '' || inputs.organization-id == ''
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: ${{ inputs.working-directory == '.' && '_infra/github-ci.json' || format('{0}/_infra/github-ci.json', inputs.working-directory) }}
+          sparse-checkout-cone-mode: false
+
+      - id: resolve
+        env:
+          PLAN: ${{ inputs.plan-role-arn }}
+          APPLY: ${{ inputs.apply-role-arn }}
+          ORG: ${{ inputs.organization-id }}
+          FILE: ${{ inputs.working-directory }}/_infra/github-ci.json
+        run: |
+          if [ -z "$PLAN" ] || [ -z "$APPLY" ] || [ -z "$ORG" ]; then
+            if [ ! -f "$FILE" ]; then
+              echo "::error::$FILE is missing. Run the Configure Synthetiq workflow, or pass plan-role-arn, apply-role-arn and organization-id."
+              exit 1
+            fi
+            acct=$(jq -r '.aws_account_id // empty' "$FILE")
+            [[ "$acct" =~ ^[0-9]{12}$ ]] || { echo "::error::aws_account_id in $FILE must be 12 digits"; exit 1; }
+            PLAN=${PLAN:-arn:aws:iam::${acct}:role/synthetiq-infra-plan}
+            APPLY=${APPLY:-arn:aws:iam::${acct}:role/synthetiq-infra-apply}
+            ORG=${ORG:-$(jq -r '.organization_id // empty' "$FILE")}
+          fi
+          [[ "$ORG" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "::error::organization id must be a UUID"; exit 1; }
+          {
+            echo "plan-role-arn=$PLAN"
+            echo "apply-role-arn=$APPLY"
+            echo "organization-id=$ORG"
+          } >> "$GITHUB_OUTPUT"
+
   # ---- PLAN (pull request) ----
   plan:
     if: github.event_name == 'pull_request'
+    needs: config
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -98,7 +143,7 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ inputs.plan-role-arn }}
+          role-to-assume: ${{ needs.config.outputs.plan-role-arn }}
           aws-region: ${{ inputs.aws-region }}
 
       - name: Generate changeset
@@ -166,6 +211,7 @@ jobs:
   # ---- APPLY (merge to main) ----
   apply:
     if: github.event_name == 'push'
+    needs: config
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -184,13 +230,13 @@ jobs:
 
       - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ inputs.apply-role-arn }}
+          role-to-assume: ${{ needs.config.outputs.apply-role-arn }}
           aws-region: ${{ inputs.aws-region }}
 
       - name: Authenticate to Synthetiq (OIDC token exchange)
         uses: actions/github-script@v9
         env:
-          ORGANIZATION_ID: ${{ inputs.organization-id }}
+          ORGANIZATION_ID: ${{ needs.config.outputs.organization-id }}
           OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
           LOGIN_URL: ${{ inputs.synthetiq-login-url }}
         with:
