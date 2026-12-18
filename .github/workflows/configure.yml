@@ -70,7 +70,7 @@ on:
         default: "."
         type: string
       console-url:
-        description: Synthetiq Console base URL, for the trust-policy link in the job summary
+        description: Synthetiq Console base URL, linked from the job summary
         required: false
         default: https://console.synthetiq.com
         type: string
@@ -172,13 +172,11 @@ jobs:
           STACK_CLI: ${{ steps.stack.outputs.cli-version }}
           BRANCH: ${{ inputs.branch }}
         run: |
-          link=$(jq -rn --arg c "$CONSOLE" --arg s "$SUBJECT" \
-            '"\($c)/console/settings/trust-policies/new?issuer=\("https://token.actions.githubusercontent.com" | @uri)&subject=\($s | @uri)"')
           pinned=$(jq -r '.dependencies["@synthetiq/cli"] // .devDependencies["@synthetiq/cli"] // empty' package.json | sed 's/^[\^~=v]*//')
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
           ## Synthetiq config is ready on \`${BRANCH}\`
 
-          1. **[Create the Synthetiq trust policy](${link})** for your CI service account (role *CI Provision Apply*), or add it by hand in Synthetiq Console › Settings › Trust policies:
+          1. **Create the Synthetiq trust policy** for your CI service account (role *CI Provision Apply*) in the [Synthetiq Console](${CONSOLE}) › **Settings › Trust policies**:
              - Issuer: \`https://token.actions.githubusercontent.com\`
              - Subject:
 

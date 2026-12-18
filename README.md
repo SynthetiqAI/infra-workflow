@@ -78,7 +78,7 @@ It runs in the `synthetiq-configure` environment, which the bootstrap stack's pl
 2. Assumes `synthetiq-infra-plan` and reads the bootstrap stack, which must be `CREATE_COMPLETE` or `UPDATE_COMPLETE`.
 3. Runs `npm install`, then the stack's `InitCommand` with the plan role, and writes `_infra/github-ci.json`.
 4. Commits `_infra/synthetiq.yaml`, `_infra/github-ci.json` and `package-lock.json` to `synthetiq-config` and pushes it.
-5. Puts the next steps in the job summary: a link to create the Synthetiq trust policy with the exact subject, and a link to open the pull request.
+5. Puts the next steps in the job summary: the Synthetiq trust policy to create, with its exact subject, and a link to open the pull request.
 
 It pushes a branch rather than opening the pull request because a pull request opened with the workflow's token doesn't start the plan.
 
@@ -91,7 +91,7 @@ It pushes a branch rather than opening the pull request because a pull request o
 | `branch` | no | `synthetiq-config` | Branch to push the config to |
 | `node-version` | no | `22` | Node version |
 | `working-directory` | no | `.` | Path to the infra root |
-| `console-url` | no | `https://console.synthetiq.com` | Synthetiq Console, for the trust-policy link |
+| `console-url` | no | `https://console.synthetiq.com` | Synthetiq Console, linked from the job summary |
 
 ## Secrets
 
