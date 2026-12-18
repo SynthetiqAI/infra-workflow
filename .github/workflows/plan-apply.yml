@@ -112,7 +112,7 @@ jobs:
             APPLY=${APPLY:-arn:aws:iam::${acct}:role/synthetiq-infra-apply}
             ORG=${ORG:-$(jq -r '.organization_id // empty' "$FILE")}
           fi
-          [[ "$ORG" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "::error::organization id must be a UUID"; exit 1; }
+          [[ "$ORG" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { echo "::error::organization id must be a UUID"; exit 1; }
           {
             echo "plan-role-arn=$PLAN"
             echo "apply-role-arn=$APPLY"

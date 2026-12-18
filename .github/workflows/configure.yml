@@ -97,7 +97,7 @@ jobs:
           BRANCH: ${{ inputs.branch }}
         run: |
           [[ "$ACCT" =~ ^[0-9]{12}$ ]] || { echo "::error::aws-account-id must be 12 digits"; exit 1; }
-          [[ "$ORG" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "::error::organization-id must be a UUID (Synthetiq Console › Settings)"; exit 1; }
+          [[ "$ORG" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || { echo "::error::organization-id must be a UUID (Synthetiq Console › Settings)"; exit 1; }
           if [ -f _infra/synthetiq.yaml ]; then
             echo "::error::_infra/synthetiq.yaml already exists. Change it in a pull request instead."
             exit 1
