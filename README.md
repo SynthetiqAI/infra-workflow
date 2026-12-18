@@ -3,7 +3,12 @@
 Reusable GitHub Actions workflow for Synthetiq BYOI infrastructure: **plan on PR,
 apply on merge**, with no long-lived credentials.
 
-Your infra repo calls it (see [`SynthetiqAI/infra-template`](https://github.com/SynthetiqAI/infra-template) for a ready-to-use starting point):
+Two reusable workflows:
+
+- **`plan-apply.yml`:** plans on every pull request that changes `_infra/`, and applies on merge to `main`.
+- **`configure.yml`:** run once after the bootstrap stack (Launch Stack) is created. It writes `_infra/` from the stack's outputs and pushes a branch to open as the first pull request.
+
+Your infra repo calls them (see [`SynthetiqAI/infra-template`](https://github.com/SynthetiqAI/infra-template) for a ready-to-use starting point):
 
 ```yaml
 name: synthetiq-infra
@@ -20,25 +25,73 @@ permissions:
 jobs:
   infra:
     uses: SynthetiqAI/infra-workflow/.github/workflows/plan-apply.yml@v1
-    with:
-      plan-role-arn:   arn:aws:iam::111122223333:role/synthetiq-infra-plan
-      apply-role-arn:  arn:aws:iam::111122223333:role/synthetiq-infra-apply
-      organization-id: <your-org-id>
     secrets:
       SYNTHETIQ_NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
 ```
 
-## Inputs
+The AWS account and the Synthetiq organization come from `_infra/github-ci.json`, which `configure.yml` writes:
+
+```json
+{ "aws_account_id": "111122223333", "organization_id": "<your-org-id>" }
+```
+
+The roles are the bootstrap stack's `synthetiq-infra-plan` and `synthetiq-infra-apply` in that account. To use other roles, pass `plan-role-arn`, `apply-role-arn` and `organization-id`; inputs win over the file.
+
+## plan-apply.yml inputs
 
 | Input | Required | Default | Description |
 |---|---|---|---|
-| `plan-role-arn` | yes | — | AWS role for the plan (change-set verbs only) |
-| `apply-role-arn` | yes | — | AWS role for the apply (full provisioning policy) |
-| `organization-id` | yes | — | Synthetiq org the apply provisions into |
+| `plan-role-arn` | no | `synthetiq-infra-plan` in the file's account | AWS role for the plan (change-set verbs only) |
+| `apply-role-arn` | no | `synthetiq-infra-apply` in the file's account | AWS role for the apply (full provisioning policy) |
+| `organization-id` | no | the file's `organization_id` | Synthetiq org the apply provisions into |
 | `aws-region` | no | `us-east-1` | Region for STS/role assumption |
 | `oidc-audience` | no | `https://api.synthetiq.com` | Audience the Synthetiq trust verifies the GitHub token against |
 | `synthetiq-login-url` | no | `https://login.synthetiq.com` | Synthetiq OAuth base URL |
 | `node-version` | no | `22` | Node version |
+| `working-directory` | no | `.` | Path to the infra root (holds `package.json`, `.npmrc`, `_infra/`) |
+
+## configure.yml
+
+```yaml
+name: Configure Synthetiq
+on:
+  workflow_dispatch:
+    inputs:
+      aws-account-id:  { description: AWS account id the bootstrap stack is in, required: true }
+      organization-id: { description: Synthetiq organization id (Console › Settings), required: true }
+permissions:
+  id-token: write   # OIDC for the plan role
+  contents: write   # push the config branch
+jobs:
+  configure:
+    uses: SynthetiqAI/infra-workflow/.github/workflows/configure.yml@v1
+    with:
+      aws-account-id:  ${{ inputs.aws-account-id }}
+      organization-id: ${{ inputs.organization-id }}
+    secrets:
+      SYNTHETIQ_NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
+```
+
+It runs in the `synthetiq-configure` environment, which the bootstrap stack's plan role trusts; GitHub creates the environment on the first run. It:
+
+1. Refuses if `_infra/synthetiq.yaml` or the config branch already exists.
+2. Assumes `synthetiq-infra-plan` and reads the bootstrap stack, which must be `CREATE_COMPLETE` or `UPDATE_COMPLETE`.
+3. Runs `npm install`, then the stack's `InitCommand` with the plan role, and writes `_infra/github-ci.json`.
+4. Commits `_infra/synthetiq.yaml`, `_infra/github-ci.json` and `package-lock.json` to `synthetiq-config` and pushes it.
+5. Puts the next steps in the job summary: a link to create the Synthetiq trust policy with the exact subject, and a link to open the pull request.
+
+It pushes a branch rather than opening the pull request because a pull request opened with the workflow's token doesn't start the plan.
+
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `aws-account-id` | yes | — | AWS account the bootstrap stack is in |
+| `organization-id` | yes | — | Synthetiq org to provision into |
+| `stack-name` | no | `synthetiq-bootstrap` | Bootstrap stack name |
+| `region` | no | `us-east-1` | Region the bootstrap stack is in |
+| `branch` | no | `synthetiq-config` | Branch to push the config to |
+| `node-version` | no | `22` | Node version |
+| `working-directory` | no | `.` | Path to the infra root |
+| `console-url` | no | `https://console.synthetiq.com` | Synthetiq Console, for the trust-policy link |
 
 ## Secrets
 
@@ -49,7 +102,7 @@ jobs:
 ## Caller prerequisites
 
 - `package.json` pinning `@synthetiq/cli` and an `.npmrc` for the private registry (the template provides both).
-- Two AWS roles trusting GitHub OIDC for the caller repo — `plan` on `…:pull_request`, `apply` on `…:ref:refs/heads/main` — with policies from `synthetiq infra permissions --stage generate|provision`.
+- Two AWS roles trusting GitHub OIDC for the caller repo — `plan` on `…:pull_request` (and `…:environment:synthetiq-configure` for `configure.yml`), `apply` on `…:ref:refs/heads/main` — with policies from `synthetiq infra permissions --stage generate|provision`. The bootstrap stack creates both.
 - A Synthetiq service account + OIDC trust on `repo:<owner>/<repo>:ref:refs/heads/main`.
 
 The OIDC subject is always the **caller** repo, so trusts key off the consumer repo — this shared workflow never widens anyone's access.
