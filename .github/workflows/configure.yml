@@ -73,6 +73,16 @@ on:
         description: Synthetiq Console base URL, linked from the job summary
         required: false
         default: https://console.synthetiq.com
+      setup-code:
+        description: The setup code from Synthetiq Console's BYOI setup, so this run reports its progress there. Leave blank otherwise.
+        required: false
+        default: ""
+        type: string
+      api-url:
+        description: Synthetiq API base URL the setup code reports to
+        required: false
+        default: https://www.synthetiq.com/api
+        type: string
         type: string
     secrets:
       SYNTHETIQ_NPM_KEY:
@@ -90,14 +100,51 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Check inputs
+      # Guided setup: report this run's progress to Synthetiq Console. Every
+      # report is best effort: one that can't be sent never fails the run.
+      - name: Report to Synthetiq Console
+        id: report-start
+        if: inputs.setup-code != ''
         env:
+          SETUP_CODE: ${{ inputs.setup-code }}
+          API_URL: ${{ inputs.api-url }}
+        run: |
+          echo "::add-mask::$SETUP_CODE"
+          cat > "$RUNNER_TEMP/report.sh" <<'EOF'
+          # usage: report '<json body>'
+          report() {
+            curl -sS --max-time 10 -o /dev/null -w "Synthetiq Console report: HTTP %{http_code}\n" \
+              -X POST "${API_URL%/}/byoi-setup/progress" \
+              -H "content-type: application/json" -H "x-synthetiq-setup-code: $SETUP_CODE" \
+              --data "$1" || echo "::warning::Couldn't report progress to Synthetiq Console"
+          }
+          EOF
+          . "$RUNNER_TEMP/report.sh"
+          # The API checks this token came from the repo the setup names,
+          # then sets the trust policy's subject to the form this repo sends.
+          token=$(curl -sS --max-time 10 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=synthetiq-byoi-setup" | jq -r '.value // empty') || token=""
+          if [ -z "$token" ]; then
+            echo "::warning::Couldn't get a GitHub OIDC token (does the calling workflow grant id-token: write?)"
+          else
+            report "$(jq -n --arg t "$token" '{event: "configure_started", oidc_token: $t}')"
+          fi
+
+      - name: Check inputs
+        id: check-inputs
+        env:
+          SETUP_CODE: ${{ inputs.setup-code }}
+          API_URL: ${{ inputs.api-url }}
           ACCT: ${{ inputs.aws-account-id }}
           ORG: ${{ inputs.organization-id }}
           BRANCH: ${{ inputs.branch }}
           NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
         run: |
           if [ -z "$NPM_KEY" ]; then
+            if [ -f "$RUNNER_TEMP/report.sh" ]; then
+              . "$RUNNER_TEMP/report.sh"
+              report '{"event":"npm_key","ok":false}'
+            fi
             echo "::error::The repository secret SYNTHETIQ_NPM_KEY is missing. Copy your organization's key from the Synthetiq Console (Settings › Infrastructure › npm registry key) and add it under Settings › Secrets and variables › Actions, then run this again."
             exit 1
           fi
@@ -113,6 +160,7 @@ jobs:
           fi
 
       - uses: aws-actions/configure-aws-credentials@v6
+        id: aws
         with:
           role-to-assume: arn:aws:iam::${{ inputs.aws-account-id }}:role/synthetiq-infra-plan
           aws-region: ${{ inputs.region }}
@@ -139,11 +187,23 @@ jobs:
           node-version: ${{ inputs.node-version }}
 
       - name: Install the pinned CLI (writes package-lock.json)
+        id: install
         env:
           SYNTHETIQ_NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
-        run: npm install
+          SETUP_CODE: ${{ inputs.setup-code }}
+          API_URL: ${{ inputs.api-url }}
+        run: |
+          # Check the key before installing, so a wrong key gets a clear message.
+          if ! npm view @synthetiq/cli version >/dev/null 2>&1; then
+            if [ -f "$RUNNER_TEMP/report.sh" ]; then . "$RUNNER_TEMP/report.sh"; report '{"event":"npm_key","ok":false}'; fi
+            echo "::error::The Synthetiq npm registry rejected SYNTHETIQ_NPM_KEY. Copy your organization's key again from the Synthetiq Console (Settings › Infrastructure › npm registry key), update the repository secret, and run this again."
+            exit 1
+          fi
+          if [ -f "$RUNNER_TEMP/report.sh" ]; then . "$RUNNER_TEMP/report.sh"; report '{"event":"npm_key","ok":true}'; fi
+          npm install
 
       - name: Write _infra/
+        id: write-infra
         env:
           INIT: ${{ steps.stack.outputs.init }}
           NOTE: ${{ steps.stack.outputs.note }}
@@ -158,8 +218,12 @@ jobs:
           cat _infra/synthetiq.yaml
 
       - name: Push the config branch
+        id: push
         env:
           BRANCH: ${{ inputs.branch }}
+          SETUP_CODE: ${{ inputs.setup-code }}
+          API_URL: ${{ inputs.api-url }}
+          COMPARE: ${{ github.server_url }}/${{ github.repository }}/compare/${{ github.event.repository.default_branch }}...${{ inputs.branch }}?expand=1
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -167,6 +231,10 @@ jobs:
           git add _infra/synthetiq.yaml _infra/github-ci.json package-lock.json
           git commit -m "Configure Synthetiq infrastructure"
           git push -u origin "$BRANCH"
+          if [ -f "$RUNNER_TEMP/report.sh" ]; then
+            . "$RUNNER_TEMP/report.sh"
+            report "$(jq -n --arg b "$BRANCH" --arg c "$COMPARE" '{event: "config_pushed", branch: $b, compare_url: $c}')"
+          fi
 
       - name: Next steps
         env:
@@ -195,3 +263,16 @@ jobs:
           if [ -n "$STACK_CLI" ] && [ -n "$pinned" ] && [ "$STACK_CLI" != "$pinned" ]; then
             echo "::warning::The bootstrap stack is for CLI $STACK_CLI, but package.json pins @synthetiq/cli $pinned. Update the stack with the $pinned template, or the apply role may be missing permissions."
           fi
+
+      - name: Report the failure to Synthetiq Console
+        if: failure() && inputs.setup-code != ''
+        env:
+          SETUP_CODE: ${{ inputs.setup-code }}
+          API_URL: ${{ inputs.api-url }}
+          STEPS: ${{ toJSON(steps) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -f "$RUNNER_TEMP/report.sh" ] || exit 0
+          . "$RUNNER_TEMP/report.sh"
+          step=$(jq -r 'to_entries | map(select(.value.outcome == "failure")) | .[0].key // "unknown"' <<<"$STEPS")
+          report "$(jq -n --arg s "$step" --arg m "Configure failed at $step. See the run log: $RUN_URL" '{event: "configure_failed", step: $s, message: $m}')"

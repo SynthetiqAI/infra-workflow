@@ -59,6 +59,7 @@ on:
     inputs:
       aws-account-id:  { description: AWS account id the bootstrap stack is in, required: true }
       organization-id: { description: Synthetiq organization id (Console › Settings), required: true }
+      setup-code:      { description: Setup code from Synthetiq Console's BYOI setup (optional), required: false }
 permissions:
   id-token: write   # OIDC for the plan role
   contents: write   # push the config branch
@@ -68,19 +69,29 @@ jobs:
     with:
       aws-account-id:  ${{ inputs.aws-account-id }}
       organization-id: ${{ inputs.organization-id }}
+      setup-code:      ${{ inputs.setup-code }}
     secrets:
       SYNTHETIQ_NPM_KEY: ${{ secrets.SYNTHETIQ_NPM_KEY }}
 ```
 
 It runs in the `synthetiq-configure` environment, which the bootstrap stack's plan role trusts; GitHub creates the environment on the first run. It:
 
-1. Refuses if `_infra/synthetiq.yaml` or the config branch already exists.
+1. Refuses if `SYNTHETIQ_NPM_KEY` is missing, or if `_infra/synthetiq.yaml` or the config branch already exists.
 2. Assumes `synthetiq-infra-plan` and reads the bootstrap stack, which must be `CREATE_COMPLETE` or `UPDATE_COMPLETE`.
-3. Runs `npm install`, then the stack's `InitCommand` with the plan role, and writes `_infra/github-ci.json`.
+3. Checks the npm registry accepts `SYNTHETIQ_NPM_KEY`, runs `npm install`, then the stack's `InitCommand` with the plan role, and writes `_infra/github-ci.json`.
 4. Commits `_infra/synthetiq.yaml`, `_infra/github-ci.json` and `package-lock.json` to `synthetiq-config` and pushes it.
 5. Puts the next steps in the job summary: the Synthetiq trust policy to create, with its exact subject, and a link to open the pull request.
 
 It pushes a branch rather than opening the pull request because a pull request opened with the workflow's token doesn't start the plan.
+
+With a `setup-code` from Synthetiq Console's BYOI setup, it also reports its progress there, so Console can show each step:
+
+- **When it starts:** a GitHub OIDC token for the audience `synthetiq-byoi-setup`. Synthetiq checks the token comes from the repo the setup names, then sets the setup's trust policy to the subject this repo sends.
+- **The npm key:** whether the registry accepted it.
+- **The branch:** the pushed branch and the link to open its pull request.
+- **A failure:** the step that failed, with a link to the run.
+
+Reports are best effort: one that can't be sent is logged as a warning and never fails the run. The code is masked in the log.
 
 | Input | Required | Default | Description |
 |---|---|---|---|
@@ -92,6 +103,8 @@ It pushes a branch rather than opening the pull request because a pull request o
 | `node-version` | no | `22` | Node version |
 | `working-directory` | no | `.` | Path to the infra root |
 | `console-url` | no | `https://console.synthetiq.com` | Synthetiq Console, linked from the job summary |
+| `setup-code` | no | — | Setup code from Synthetiq Console's BYOI setup; this run reports its progress there |
+| `api-url` | no | `https://www.synthetiq.com/api` | Synthetiq API the setup code reports to |
 
 ## Secrets
 
